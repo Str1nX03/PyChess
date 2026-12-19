@@ -7,7 +7,10 @@
   const PROMO_ORDER = ["q", "r", "b", "n"];
   const PROMO_GLYPHS = { q: "♛", r: "♜", b: "♝", n: "♞" };
   const PROMO_NAMES = { q: "Queen", r: "Rook", b: "Bishop", n: "Knight" };
-  const LEVEL_NAMES = { easy: "Easy", medium: "Medium", hard: "Hard", max: "Maximum" };
+  const ELO_MIN = 1350;
+  const ELO_MAX = 2850;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ARROW_COLOR = "#b7e878";
 
   const TIME_CONTROLS = {
     "1+0": { base: 60, inc: 0 },
@@ -39,6 +42,7 @@
     moves: document.getElementById("moves"),
     statusPill: document.getElementById("status-pill"),
     hint: document.getElementById("hint"),
+    arrowLayer: document.getElementById("arrow-layer"),
     promotion: document.getElementById("promotion"),
     promotionOptions: document.getElementById("promotion-options"),
     gameOver: document.getElementById("game-over"),
@@ -46,7 +50,8 @@
     gameOverSub: document.getElementById("game-over-sub"),
     timeSelect: document.getElementById("time-select"),
     sideSelect: document.getElementById("side-select"),
-    levelSelect: document.getElementById("level-select"),
+    eloSlider: document.getElementById("elo-slider"),
+    eloOutput: document.getElementById("elo-output"),
     newGame: document.getElementById("new-game"),
     rematch: document.getElementById("rematch"),
     flipBoard: document.getElementById("flip-board"),
@@ -59,7 +64,9 @@
     selected: null,
     orientation: "w",
     playerColor: "w",
-    difficulty: "medium",
+    elo: 2000,
+    highlights: new Set(),
+    arrows: [],
     history: [],
     lastMove: null,
     check: false,
@@ -80,6 +87,8 @@
   };
 
   let evalSeq = 0;
+  let rightDrag = null;
+  let pendingAnimations = [];
 
   /* ------------------------------------------------------------------ */
   /* Helpers                                                             */
@@ -149,6 +158,86 @@
     return targets;
   }
 
+  function squareToPoint(square) {
+    const fileIndex = FILES.indexOf(square[0]);
+    const rank = Number(square[1]);
+    const col = state.orientation === "w" ? fileIndex : 7 - fileIndex;
+    const row = state.orientation === "w" ? 8 - rank : rank - 1;
+    return { x: col + 0.5, y: row + 0.5 };
+  }
+
+  function clientToPoint(clientX, clientY) {
+    const rect = els.board.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * 8,
+      y: ((clientY - rect.top) / rect.height) * 8,
+    };
+  }
+
+  function squareAtClient(clientX, clientY) {
+    const rect = els.board.getBoundingClientRect();
+    const x = (clientX - rect.left) / rect.width;
+    const y = (clientY - rect.top) / rect.height;
+    if (x < 0 || x >= 1 || y < 0 || y >= 1) return null;
+    const col = Math.floor(x * 8);
+    const row = Math.floor(y * 8);
+    const fileIndex = state.orientation === "w" ? col : 7 - col;
+    const rank = state.orientation === "w" ? 8 - row : row + 1;
+    return FILES[fileIndex] + String(rank);
+  }
+
+  function createArrowElement(from, to, temporary) {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 0.05) return null;
+    const ux = dx / length;
+    const uy = dy / length;
+    const line = document.createElementNS(SVG_NS, "line");
+    line.setAttribute("x1", from.x.toFixed(3));
+    line.setAttribute("y1", from.y.toFixed(3));
+    line.setAttribute("x2", (to.x - ux * 0.24).toFixed(3));
+    line.setAttribute("y2", (to.y - uy * 0.24).toFixed(3));
+    line.setAttribute("stroke", ARROW_COLOR);
+    line.setAttribute("stroke-width", "0.135");
+    line.setAttribute("stroke-linecap", "round");
+    line.setAttribute("marker-end", "url(#arrowhead)");
+    line.setAttribute("opacity", temporary ? "0.55" : "0.86");
+    return line;
+  }
+
+  function renderArrows() {
+    const layer = els.arrowLayer;
+    layer.replaceChildren();
+
+    for (const arrow of state.arrows) {
+      if (arrow.from === arrow.to) continue;
+      const line = createArrowElement(
+        squareToPoint(arrow.from),
+        squareToPoint(arrow.to),
+        false
+      );
+      if (line) layer.appendChild(line);
+    }
+
+    if (rightDrag && rightDrag.moved && rightDrag.to) {
+      const line = createArrowElement(
+        squareToPoint(rightDrag.from),
+        rightDrag.to,
+        true
+      );
+      if (line) layer.appendChild(line);
+    }
+  }
+
+  function updateEloUI() {
+    const value = Number(state.elo);
+    if (els.eloSlider) els.eloSlider.value = String(value);
+    if (els.eloOutput) els.eloOutput.textContent = String(value);
+    const fill = ((value - ELO_MIN) / (ELO_MAX - ELO_MIN)) * 100;
+    if (els.eloSlider) els.eloSlider.style.setProperty("--fill", `${fill}%`);
+  }
+
   function formatClock(ms) {
     if (ms <= 0) return "0:00.0";
     if (ms < 10000) {
@@ -168,7 +257,35 @@
   /* Rendering                                                           */
   /* ------------------------------------------------------------------ */
 
+  function animateMoves(animations) {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const squareSize = els.board.getBoundingClientRect().width / 8;
+    for (const anim of animations) {
+      if (anim.from === anim.to) continue;
+      const pieceEl = els.board.querySelector(
+        `.square[data-square="${anim.to}"] .piece`
+      );
+      if (!pieceEl) continue;
+      const fromPoint = squareToPoint(anim.from);
+      const toPoint = squareToPoint(anim.to);
+      const dx = (fromPoint.x - toPoint.x) * squareSize;
+      const dy = (fromPoint.y - toPoint.y) * squareSize;
+      pieceEl.animate(
+        [
+          { transform: `translate(${dx}px, ${dy}px)` },
+          { transform: "translate(0px, 0px)" },
+        ],
+        {
+          duration: 230,
+          easing: "cubic-bezier(0.2, 0.85, 0.25, 1)",
+        }
+      );
+    }
+  }
+
   function renderBoard() {
+    const animations = pendingAnimations;
+    pendingAnimations = [];
     const pieces = parseFen(state.fen);
     const targets = legalTargets();
     const selectedTargets = state.selected ? targets.get(state.selected) : null;
@@ -223,6 +340,7 @@
         }
         if (state.selected === square) squareEl.classList.add("selected");
         if (checkSquare === square) squareEl.classList.add("check");
+        if (state.highlights.has(square)) squareEl.classList.add("highlighted");
 
         if (selectedTargets && selectedTargets.has(square)) {
           squareEl.classList.add("target");
@@ -247,6 +365,7 @@
     }
 
     els.board.replaceChildren(fragment);
+    if (animations.length > 0) animateMoves(animations);
   }
 
   function renderPlayers() {
@@ -263,10 +382,9 @@
       if (isPlayer) {
         els[`${side}Sub`].textContent = `Playing ${colorName}${state.tc.base == null ? " · Unlimited" : ""}`;
       } else {
-        const level = LEVEL_NAMES[state.difficulty] || state.difficulty;
         els[`${side}Sub`].textContent = state.thinking
-          ? `Level: ${level} · Thinking…`
-          : `Level: ${level}`;
+          ? `Elo ${state.elo} · Thinking…`
+          : `Elo ${state.elo}`;
       }
     };
 
@@ -363,7 +481,7 @@
   function updateStatus() {
     let text = "Ready";
     let kind = "ready";
-    let hint = "Click a piece, then a highlighted square to move.";
+    let hint = "Left-click to move. Right-click to highlight, right-drag to draw arrows.";
 
     if (state.error) {
       text = "Error";
@@ -503,6 +621,26 @@
   /* ------------------------------------------------------------------ */
 
   function applyState(res, move, moverColor) {
+    let animations = [];
+    if (move) {
+      const before = parseFen(state.fen);
+      const movingPiece = before[move.from];
+      animations.push({ from: move.from, to: move.to });
+      if (
+        movingPiece &&
+        movingPiece.type === "k" &&
+        Math.abs(FILES.indexOf(move.from[0]) - FILES.indexOf(move.to[0])) === 2
+      ) {
+        const rank = move.from[1];
+        if (move.to[0] === "g") {
+          animations.push({ from: `h${rank}`, to: `f${rank}` });
+        } else if (move.to[0] === "c") {
+          animations.push({ from: `a${rank}`, to: `d${rank}` });
+        }
+      }
+    }
+    pendingAnimations = animations;
+
     state.fen = res.fen;
     state.turn = res.turn;
     state.legal = res.legal || [];
@@ -514,6 +652,10 @@
     if (move) {
       state.lastMove = { from: move.from, to: move.to };
       state.history.push({ san: move.san, color: moverColor });
+      state.highlights.clear();
+      state.arrows = [];
+      rightDrag = null;
+      renderArrows();
       onMoveApplied(moverColor);
     }
 
@@ -578,6 +720,7 @@
     state.selected = null;
     renderBoard();
     updateStatus();
+    updateClocksUI();
 
     try {
       const res = await api("/api/move", { fen: state.fen, from, to, promotion });
@@ -599,18 +742,23 @@
     }
   }
 
+  // Kept as a thin wrapper so the Elo slider value is used for every reply.
   async function engineTurn(token) {
     if (token !== state.gameToken) return;
     state.thinking = true;
     state.selected = null;
     state.error = null;
     closePromotion();
-    renderAll();
+    // Update only the side UI here — re-rendering the board would cancel the
+    // player's piece slide animation that was just started by applyState().
+    renderPlayers();
+    updateClocksUI();
+    updateStatus();
 
     try {
       const res = await api("/api/engine/move", {
         fen: state.fen,
-        difficulty: state.difficulty,
+        elo: state.elo,
       });
       if (token !== state.gameToken) return;
       if (state.gameOver) {
@@ -618,6 +766,7 @@
         renderAll();
         return;
       }
+      // Note: applyState() below renders the board once with the slide animation.
       const mover = state.turn;
       state.thinking = false;
       applyState(res, res.move, mover);
@@ -651,7 +800,11 @@
 
     state.playerColor = els.sideSelect.value;
     state.orientation = state.playerColor;
-    state.difficulty = els.levelSelect.value;
+    state.elo = Number(els.eloSlider.value);
+    state.highlights.clear();
+    state.arrows = [];
+    rightDrag = null;
+    renderArrows();
 
     const tcDef = TIME_CONTROLS[els.timeSelect.value];
     if (tcDef) {
@@ -754,6 +907,120 @@
     onSquareClick(squareEl.dataset.square);
   });
 
+  // Any left click anywhere clears square highlights and arrows.
+  document.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    if (state.highlights.size === 0 && state.arrows.length === 0) return;
+    state.highlights.clear();
+    state.arrows = [];
+    els.board
+      .querySelectorAll(".square.highlighted")
+      .forEach((el) => el.classList.remove("highlighted"));
+    renderArrows();
+  });
+
+  // Right-click / right-drag annotation layer.
+  els.board.parentElement.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+  });
+
+  els.board.addEventListener("pointerdown", (event) => {
+    if (event.button !== 2) return;
+    const squareEl = event.target.closest(".square");
+    if (!squareEl) return;
+    event.preventDefault();
+    if (state.pendingPromotion) return;
+
+    rightDrag = {
+      from: squareEl.dataset.square,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: false,
+      to: null,
+    };
+    try {
+      els.board.setPointerCapture(event.pointerId);
+    } catch (err) {
+      /* pointer capture is best-effort */
+    }
+  });
+
+  els.board.addEventListener("pointermove", (event) => {
+    if (!rightDrag || event.pointerId !== rightDrag.pointerId) return;
+    event.preventDefault();
+
+    const distance = Math.hypot(
+      event.clientX - rightDrag.startX,
+      event.clientY - rightDrag.startY
+    );
+    rightDrag.moved = distance > 8;
+
+    const overSquare = squareAtClient(event.clientX, event.clientY);
+    if (overSquare && overSquare !== rightDrag.from) {
+      rightDrag.to = squareToPoint(overSquare);
+    } else if (rightDrag.moved) {
+      const point = clientToPoint(event.clientX, event.clientY);
+      const origin = squareToPoint(rightDrag.from);
+      const target =
+        overSquare === rightDrag.from ||
+        Math.hypot(point.x - origin.x, point.y - origin.y) < 0.2
+          ? null
+          : point;
+      rightDrag.to = target;
+    } else {
+      rightDrag.to = null;
+    }
+    renderArrows();
+  });
+
+  function finishRightDrag(event, cancelled) {
+    if (!rightDrag || event.pointerId !== rightDrag.pointerId) return;
+    const drag = rightDrag;
+    rightDrag = null;
+    try {
+      els.board.releasePointerCapture(event.pointerId);
+    } catch (err) {
+      /* ignore */
+    }
+
+    if (!cancelled) {
+      const overSquare = squareAtClient(event.clientX, event.clientY);
+      if (drag.moved && overSquare && overSquare !== drag.from) {
+        const index = state.arrows.findIndex(
+          (arrow) => arrow.from === drag.from && arrow.to === overSquare
+        );
+        if (index >= 0) {
+          state.arrows.splice(index, 1);
+        } else {
+          state.arrows.push({ from: drag.from, to: overSquare });
+        }
+      } else if (!drag.moved || overSquare === drag.from) {
+        if (state.highlights.has(drag.from)) {
+          state.highlights.delete(drag.from);
+        } else {
+          state.highlights.add(drag.from);
+        }
+        renderBoard();
+      }
+    }
+    renderArrows();
+  }
+
+  els.board.addEventListener("pointerup", (event) => {
+    if (event.button === 2 || rightDrag) finishRightDrag(event, false);
+  });
+
+  els.board.addEventListener("pointercancel", (event) => {
+    if (rightDrag) finishRightDrag(event, true);
+  });
+
+  els.eloSlider.addEventListener("input", () => {
+    state.elo = Number(els.eloSlider.value);
+    updateEloUI();
+    renderPlayers();
+  });
+
   els.promotion.addEventListener("click", (event) => {
     if (event.target === els.promotion) {
       closePromotion();
@@ -776,7 +1043,8 @@
     renderAll();
   });
 
-  // Changing time / side / difficulty only takes effect on New Game.
+  // Changing time / side only takes effect on New Game; Elo applies live.
+  updateEloUI();
   renderAll();
   setInterval(tick, 100);
   newGame();

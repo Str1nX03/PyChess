@@ -20,13 +20,9 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 DEFAULT_ENGINE = BASE_DIR / "stockfish_13" / "stockfish_13_win_x64.exe"
 
-# difficulty -> (Skill Level, search depth)
-DIFFICULTIES = {
-    "easy": (3, 5),
-    "medium": (8, 8),
-    "hard": (14, 11),
-    "max": (20, 14),
-}
+ELO_MIN = 1350
+ELO_MAX = 2850
+ENGINE_MOVE_DEPTH = 14
 
 EVAL_DEPTH_DEFAULT = 11
 EVAL_DEPTH_MAX = 16
@@ -126,20 +122,27 @@ class Stockfish:
         fen: str,
         *,
         skill: int = 20,
+        elo: Optional[int] = None,
         depth: int = EVAL_DEPTH_DEFAULT,
         timeout: float = 20.0,
     ) -> tuple[Optional[str], Optional[tuple[str, int]]]:
-        """Run a single search and return (bestmove_uci, ("cp"|"mate", value))."""
+        """Run a single search and return (bestmove_uci, ("cp"|"mate", value)).
+
+        When ``elo`` is provided Stockfish's UCI_LimitStrength/UCI_Elo weakening
+        is used instead of a fixed Skill Level.
+        """
         async with self.lock:
             if self.proc is None or self.proc.returncode is not None:
                 await self.start()
-            await self.set_options(
-                {
-                    "MultiPV": 1,
-                    "UCI_LimitStrength": False,
-                    "Skill Level": max(0, min(20, int(skill))),
-                }
-            )
+            options: dict[str, object] = {"MultiPV": 1}
+            if elo is not None:
+                options["Skill Level"] = 20
+                options["UCI_LimitStrength"] = True
+                options["UCI_Elo"] = max(ELO_MIN, min(ELO_MAX, int(elo)))
+            else:
+                options["UCI_LimitStrength"] = False
+                options["Skill Level"] = max(0, min(20, int(skill)))
+            await self.set_options(options)
             safe_fen = fen.strip().replace("\n", " ").replace("\r", " ")
             await self._send(f"position fen {safe_fen}")
             await self._send(f"go depth {max(1, int(depth))}")
@@ -232,7 +235,7 @@ class MoveRequest(FENRequest):
 
 
 class EngineMoveRequest(FENRequest):
-    difficulty: str = Field(default="medium", max_length=16)
+    elo: int = Field(default=2000, ge=ELO_MIN, le=ELO_MAX)
 
 
 class EvalRequest(FENRequest):
@@ -327,9 +330,10 @@ async def engine_move(req: EngineMoveRequest) -> dict:
     if board.is_game_over(claim_draw=True):
         raise HTTPException(status_code=400, detail="The game is already over")
 
-    skill, depth = DIFFICULTIES.get(req.difficulty.lower(), DIFFICULTIES["medium"])
     try:
-        bestmove, _ = await ENGINE.search(req.fen, skill=skill, depth=depth)
+        bestmove, _ = await ENGINE.search(
+            req.fen, elo=req.elo, depth=ENGINE_MOVE_DEPTH
+        )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Engine error: {exc}") from exc
 
@@ -358,7 +362,7 @@ async def engine_move(req: EngineMoveRequest) -> dict:
         "uci": move.uci(),
         "san": san,
     }
-    state["difficulty"] = req.difficulty.lower()
+    state["elo"] = req.elo
     return state
 
 

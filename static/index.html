@@ -11,49 +11,6 @@
 <body>
   <div class="backdrop"></div>
   <div class="app">
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">♞</span>
-        <div class="brand-text">
-          <strong>PyChess</strong>
-          <small>Stockfish 13</small>
-        </div>
-      </div>
-      <div class="controls">
-        <label class="field">
-          <span>Time</span>
-          <select id="time-select">
-            <option value="1+0">1 min</option>
-            <option value="3+0">3 min</option>
-            <option value="3+2">3 | 2</option>
-            <option value="5+0">5 min</option>
-            <option value="10+0" selected>10 min</option>
-            <option value="10+5">10 | 5</option>
-            <option value="15+10">15 | 10</option>
-            <option value="unlimited">Unlimited</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Play as</span>
-          <select id="side-select">
-            <option value="w" selected>White</option>
-            <option value="b">Black</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Level</span>
-          <select id="level-select">
-            <option value="easy">Easy</option>
-            <option value="medium" selected>Medium</option>
-            <option value="hard">Hard</option>
-            <option value="max">Maximum</option>
-          </select>
-        </label>
-        <button id="new-game" class="btn primary" type="button">New Game</button>
-        <button id="flip-board" class="btn icon" type="button" title="Flip board" aria-label="Flip board">⇅</button>
-      </div>
-    </header>
-
     <main class="game">
       <aside class="eval-column" aria-label="Engine evaluation">
         <div class="eval-bar" id="eval-bar">
@@ -69,7 +26,7 @@
             <span class="avatar" id="top-avatar">♚</span>
             <div class="player-text">
               <div class="player-name" id="top-name">Stockfish 13</div>
-              <div class="player-sub" id="top-sub">Level: Medium</div>
+              <div class="player-sub" id="top-sub">Elo 2000</div>
             </div>
           </div>
           <div class="clock" id="top-clock">10:00</div>
@@ -77,6 +34,15 @@
 
         <div class="board-shell">
           <div class="board" id="board" aria-label="Chessboard"></div>
+
+          <svg class="arrows" id="arrows" viewBox="0 0 8 8" aria-hidden="true">
+            <defs>
+              <marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto">
+                <path d="M0,0 L10,5 L0,10 z" fill="#b7e878"></path>
+              </marker>
+            </defs>
+            <g id="arrow-layer"></g>
+          </svg>
 
           <div class="promotion" id="promotion" hidden>
             <div class="promotion-card">
@@ -108,6 +74,49 @@
       </section>
 
       <aside class="panel">
+        <div class="panel-top">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">♞</span>
+            <div class="brand-text">
+              <strong>PyChess</strong>
+              <small>Stockfish 13</small>
+            </div>
+          </div>
+          <button id="flip-board" class="btn icon" type="button" title="Flip board" aria-label="Flip board">⇅</button>
+        </div>
+
+        <div class="panel-settings">
+          <div class="settings-row">
+            <label class="field">
+              <span>Time</span>
+              <select id="time-select">
+                <option value="1+0">1 min</option>
+                <option value="3+0">3 min</option>
+                <option value="3+2">3 | 2</option>
+                <option value="5+0">5 min</option>
+                <option value="10+0" selected>10 min</option>
+                <option value="10+5">10 | 5</option>
+                <option value="15+10">15 | 10</option>
+                <option value="unlimited">Unlimited</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Play as</span>
+              <select id="side-select">
+                <option value="w" selected>White</option>
+                <option value="b">Black</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field elo-field">
+            <span>Elo <output id="elo-output" for="elo-slider">2000</output></span>
+            <input id="elo-slider" type="range" min="1350" max="2850" step="50" value="2000" aria-label="Engine Elo">
+          </label>
+
+          <button id="new-game" class="btn primary" type="button">New Game</button>
+        </div>
+
         <div class="panel-header">
           <span class="panel-title">Moves</span>
           <span class="status-pill" id="status-pill">Ready</span>
@@ -120,7 +129,7 @@
             <span>Evaluation</span>
             <strong id="eval-detail">0.00</strong>
           </div>
-          <div class="hint" id="hint">Click a piece, then a highlighted square to move.</div>
+          <div class="hint" id="hint">Left-click to move. Right-click to highlight, right-drag to draw arrows.</div>
         </div>
       </aside>
     </main>
