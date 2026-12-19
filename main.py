@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import shutil
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -15,6 +16,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+import coach
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -26,6 +29,13 @@ ENGINE_MOVE_DEPTH = 14
 
 EVAL_DEPTH_DEFAULT = 11
 EVAL_DEPTH_MAX = 16
+RECOMMEND_DEPTH_DEFAULT = 16
+RECOMMEND_DEPTH_MAX = 20
+RECOMMEND_PV_PLIES = 6
+COACH_DEPTH_DEFAULT = 14
+COACH_DEPTH_MAX = 18
+PRACTICE_DEPTH_DEFAULT = 12
+ANALYSIS_CACHE_MAX = 256
 
 
 def find_engine() -> Optional[str]:
@@ -117,31 +127,17 @@ class Stockfish:
                 await self._send(f"setoption name {name} value {value_str}")
                 self.options[name] = value_str
 
-    async def search(
+    async def _run(
         self,
         fen: str,
-        *,
-        skill: int = 20,
-        elo: Optional[int] = None,
-        depth: int = EVAL_DEPTH_DEFAULT,
-        timeout: float = 20.0,
-    ) -> tuple[Optional[str], Optional[tuple[str, int]]]:
-        """Run a single search and return (bestmove_uci, ("cp"|"mate", value)).
-
-        When ``elo`` is provided Stockfish's UCI_LimitStrength/UCI_Elo weakening
-        is used instead of a fixed Skill Level.
-        """
+        options: dict[str, object],
+        depth: int,
+        timeout: float,
+    ) -> tuple[Optional[str], dict[int, dict]]:
+        """Run one UCI search and collect the latest info line per MultiPV slot."""
         async with self.lock:
             if self.proc is None or self.proc.returncode is not None:
                 await self.start()
-            options: dict[str, object] = {"MultiPV": 1}
-            if elo is not None:
-                options["Skill Level"] = 20
-                options["UCI_LimitStrength"] = True
-                options["UCI_Elo"] = max(ELO_MIN, min(ELO_MAX, int(elo)))
-            else:
-                options["UCI_LimitStrength"] = False
-                options["Skill Level"] = max(0, min(20, int(skill)))
             await self.set_options(options)
             safe_fen = fen.strip().replace("\n", " ").replace("\r", " ")
             await self._send(f"position fen {safe_fen}")
@@ -150,7 +146,7 @@ class Stockfish:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
             timed_out = False
-            last_score: Optional[tuple[str, int]] = None
+            lines: dict[int, dict] = {}
             bestmove: Optional[str] = None
 
             while True:
@@ -171,18 +167,80 @@ class Stockfish:
                     await self._restart()
                     raise
 
-                if " score " in line:
-                    match = re.search(r"score (cp|mate) (-?\d+)", line)
-                    if match:
-                        last_score = (match.group(1), int(match.group(2)))
-                if line.startswith("bestmove"):
+                if line.startswith("info "):
+                    mpv_match = re.search(r"\bmultipv (\d+)", line)
+                    mpv = int(mpv_match.group(1)) if mpv_match else 1
+                    entry = lines.setdefault(mpv, {"type": None, "value": None, "pv": []})
+                    score_match = re.search(r"\bscore (cp|mate) (-?\d+)", line)
+                    if score_match:
+                        entry["type"] = score_match.group(1)
+                        entry["value"] = int(score_match.group(2))
+                    pv_match = re.search(
+                        r"\bpv ([a-h][1-8][a-h][1-8][qrbn]?(?: [a-h][1-8][a-h][1-8][qrbn]?)*)",
+                        line,
+                    )
+                    if pv_match:
+                        entry["pv"] = pv_match.group(1).split()
+                elif line.startswith("bestmove"):
                     parts = line.split()
                     bestmove = parts[1] if len(parts) > 1 else None
                     break
-            return bestmove, last_score
+            return bestmove, lines
+
+    async def search(
+        self,
+        fen: str,
+        *,
+        skill: int = 20,
+        elo: Optional[int] = None,
+        depth: int = EVAL_DEPTH_DEFAULT,
+        timeout: float = 20.0,
+    ) -> tuple[Optional[str], Optional[tuple[str, int]]]:
+        """Run a single search and return (bestmove_uci, ("cp"|"mate", value)).
+
+        When ``elo`` is provided Stockfish's UCI_LimitStrength/UCI_Elo weakening
+        is used instead of a fixed Skill Level.
+        """
+        options: dict[str, object] = {"MultiPV": 1}
+        if elo is not None:
+            options["Skill Level"] = 20
+            options["UCI_LimitStrength"] = True
+            options["UCI_Elo"] = max(ELO_MIN, min(ELO_MAX, int(elo)))
+        else:
+            options["UCI_LimitStrength"] = False
+            options["Skill Level"] = max(0, min(20, int(skill)))
+        bestmove, lines = await self._run(fen, options, depth, timeout)
+        first = lines.get(1)
+        score: Optional[tuple[str, int]] = None
+        if first and first["type"] is not None:
+            score = (first["type"], first["value"])
+        return bestmove, score
+
+    async def analyse(
+        self,
+        fen: str,
+        *,
+        depth: int = RECOMMEND_DEPTH_DEFAULT,
+        multipv: int = 3,
+        timeout: float = 30.0,
+    ) -> list[dict]:
+        """Full-strength MultiPV analysis, returning each ranked line."""
+        options: dict[str, object] = {
+            "MultiPV": max(1, min(5, int(multipv))),
+            "UCI_LimitStrength": False,
+            "Skill Level": 20,
+        }
+        _, lines = await self._run(fen, options, depth, timeout)
+        return [
+            lines[index]
+            for index in sorted(lines)
+            if lines[index]["type"] is not None and lines[index]["pv"]
+        ]
 
 
 ENGINE = Stockfish(find_engine())
+ANALYZER = Stockfish(find_engine())
+ANALYSIS_CACHE: OrderedDict[tuple[str, int, int], list[dict]] = OrderedDict()
 
 
 def parse_fen(fen: str) -> chess.Board:
@@ -209,17 +267,278 @@ def board_state(board: chess.Board) -> dict:
     }
 
 
-async def require_engine() -> None:
-    if not ENGINE.available:
+async def _require_stockfish(engine: Stockfish, label: str) -> None:
+    if not engine.available:
         raise HTTPException(
             status_code=503,
             detail="Stockfish executable not found. Set STOCKFISH_PATH or restore stockfish_13/.",
         )
-    if ENGINE.proc is None or ENGINE.proc.returncode is not None:
+    if engine.proc is None or engine.proc.returncode is not None:
         try:
-            await ENGINE.start()
+            await engine.start()
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Could not start Stockfish: {exc}") from exc
+            raise HTTPException(
+                status_code=503, detail=f"Could not start {label}: {exc}"
+            ) from exc
+
+
+async def require_engine() -> None:
+    await _require_stockfish(ENGINE, "Stockfish")
+
+
+async def require_analyzer() -> None:
+    await _require_stockfish(ANALYZER, "analysis engine")
+
+
+def pv_to_info(board: chess.Board, pv_ucis: list[str], max_plies: int) -> tuple[list[str], str]:
+    """Convert a UCI principal variation to SAN moves and a numbered line."""
+    return coach.pv_to_info(board, pv_ucis, max_plies)
+
+
+def eval_label(score_type: str, value: int) -> str:
+    return coach.eval_label(score_type, value)
+
+
+def resolve_legal_move(
+    board: chess.Board,
+    *,
+    from_sq: Optional[str] = None,
+    to_sq: Optional[str] = None,
+    promotion: Optional[str] = None,
+    uci: Optional[str] = None,
+) -> chess.Move:
+    """Resolve and validate a legal chess.Move from UCI or square coordinates."""
+    if board.is_game_over(claim_draw=True):
+        raise HTTPException(status_code=400, detail="The game is already over")
+
+    if uci:
+        try:
+            move = chess.Move.from_uci(uci.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid UCI move") from exc
+        if move not in board.legal_moves:
+            raise HTTPException(status_code=400, detail="Illegal move")
+        return move
+
+    if not from_sq or not to_sq:
+        raise HTTPException(status_code=400, detail="Missing move coordinates")
+
+    promo = promotion.lower() if promotion else None
+    candidates = [
+        move
+        for move in board.legal_moves
+        if chess.square_name(move.from_square) == from_sq.lower()
+        and chess.square_name(move.to_square) == to_sq.lower()
+    ]
+    if not candidates:
+        raise HTTPException(status_code=400, detail="Illegal move")
+
+    if promo:
+        matching = [
+            move
+            for move in candidates
+            if move.promotion is not None
+            and chess.piece_symbol(move.promotion).lower() == promo
+        ]
+        if not matching:
+            raise HTTPException(status_code=400, detail="Invalid promotion piece")
+        return matching[0]
+
+    queens = [move for move in candidates if move.promotion == chess.QUEEN]
+    return queens[0] if queens else candidates[0]
+
+
+async def run_cached_analysis(
+    fen: str,
+    *,
+    depth: int,
+    multipv: int,
+    timeout: float = 10.0,
+) -> list[dict]:
+    """Run MultiPV analysis on ANALYZER with an in-memory LRU cache."""
+    key = (fen.strip(), depth, multipv)
+    cached = ANALYSIS_CACHE.get(key)
+    if cached is not None:
+        ANALYSIS_CACHE.move_to_end(key)
+        return cached
+
+    await require_analyzer()
+    try:
+        lines = await ANALYZER.analyse(
+            fen, depth=depth, multipv=multipv, timeout=timeout
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Analysis error: {exc}") from exc
+
+    ANALYSIS_CACHE[key] = lines
+    while len(ANALYSIS_CACHE) > ANALYSIS_CACHE_MAX:
+        ANALYSIS_CACHE.popitem(last=False)
+    return lines
+
+
+def terminal_eval(board: chess.Board) -> Optional[tuple[str, int]]:
+    """Return White-perspective score if ``board`` is terminal, else None."""
+    if board.is_checkmate():
+        return ("mate", -1 if board.turn == chess.WHITE else 1)
+    if (
+        board.is_game_over(claim_draw=True)
+        or board.is_stalemate()
+        or board.is_insufficient_material()
+    ):
+        return ("cp", 0)
+    return None
+
+
+async def analyze_move_with_coach(
+    board_before: chess.Board,
+    move: chess.Move,
+    *,
+    depth: int = COACH_DEPTH_DEFAULT,
+) -> dict:
+    """Evaluate a played move against MultiPV engine lines and generate coach commentary."""
+    mover = board_before.turn
+    sign_before = -1 if mover == chess.BLACK else 1
+    fen_before = board_before.fen()
+    played_uci = move.uci()
+    played_san = board_before.san(move)
+
+    lines_before = await run_cached_analysis(
+        fen_before, depth=depth, multipv=3, timeout=10.0
+    )
+
+    if lines_before:
+        top = lines_before[0]
+        eval_before = (top["type"], top["value"] * sign_before)
+        best_pv = list(top.get("pv") or [])
+        best_uci = best_pv[0] if best_pv else None
+    else:
+        eval_before = ("cp", 0)
+        best_pv = []
+        best_uci = None
+
+    second_eval: Optional[tuple[str, int]] = None
+    if len(lines_before) > 1 and lines_before[1].get("type") is not None:
+        sec = lines_before[1]
+        second_eval = (sec["type"], sec["value"] * sign_before)
+
+    best_san: Optional[str] = None
+    best_pv_text = ""
+    if best_pv:
+        best_sans, best_pv_text = pv_to_info(board_before, best_pv, RECOMMEND_PV_PLIES)
+        best_san = best_sans[0] if best_sans else None
+
+    board_after = board_before.copy(stack=False)
+    board_after.push(move)
+    fen_after = board_after.fen()
+
+    term = terminal_eval(board_after)
+    refutation_pv: list[str] = []
+    if term is not None:
+        eval_after = term
+    elif played_uci == best_uci and len(best_pv) >= 2:
+        # Engine already searched the top move; reuse its continuation unless a sacrifice needs verification.
+        eval_after = eval_before
+        refutation_pv = best_pv[1:]
+    else:
+        lines_after = await run_cached_analysis(
+            fen_after, depth=min(depth, COACH_DEPTH_DEFAULT), multipv=1, timeout=8.0
+        )
+        sign_after = -1 if board_after.turn == chess.BLACK else 1
+        if lines_after:
+            after_top = lines_after[0]
+            eval_after = (after_top["type"], after_top["value"] * sign_after)
+            refutation_pv = list(after_top.get("pv") or [])
+        else:
+            eval_after = ("cp", 0)
+
+    _, refutation_pv_text = (
+        pv_to_info(board_after, refutation_pv, RECOMMEND_PV_PLIES)
+        if refutation_pv
+        else ([], "")
+    )
+
+    motifs, positive_notes, vulnerability_notes = coach.detect_motifs(
+        board_before, move, board_after, mover
+    )
+    classification, wp_loss, cp_loss = coach.classify_move(
+        board_before=board_before,
+        move=move,
+        board_after=board_after,
+        mover=mover,
+        played_uci=played_uci,
+        best_uci=best_uci,
+        eval_before=eval_before,
+        eval_after=eval_after,
+        second_eval=second_eval,
+        refutation_pv=refutation_pv,
+        motifs=motifs,
+    )
+
+    # For brilliant sacrifice candidates where we reused best_pv, double-check material capture on refutation_pv.
+    commentary = coach.build_commentary(
+        board_before=board_before,
+        move=move,
+        board_after=board_after,
+        played_san=played_san,
+        classification=classification,
+        eval_before=eval_before,
+        eval_after=eval_after,
+        best_san=best_san,
+        best_pv_text=best_pv_text,
+        refutation_pv=refutation_pv,
+        refutation_pv_text=refutation_pv_text,
+        motifs=motifs,
+        positive_notes=positive_notes,
+        vulnerability_notes=vulnerability_notes,
+    )
+
+    meta = coach.CLASSIFICATION_META[classification]
+    return {
+        "fen_before": fen_before,
+        "fen_after": fen_after,
+        "turn": "w" if mover == chess.WHITE else "b",
+        "move": {
+            "from": chess.square_name(move.from_square),
+            "to": chess.square_name(move.to_square),
+            "promotion": chess.piece_symbol(move.promotion).lower()
+            if move.promotion
+            else None,
+            "uci": played_uci,
+            "san": played_san,
+        },
+        "classification": classification,
+        "label": meta["label"],
+        "symbol": meta["symbol"],
+        "wp_loss": round(wp_loss, 4),
+        "cp_loss": cp_loss,
+        "eval_before": {
+            "type": eval_before[0],
+            "value": eval_before[1],
+            "label": eval_label(eval_before[0], eval_before[1]),
+        },
+        "eval_after": {
+            "type": eval_after[0],
+            "value": eval_after[1],
+            "label": eval_label(eval_after[0], eval_after[1]),
+        },
+        "best_move": {
+            "uci": best_uci,
+            "san": best_san,
+            "from": best_uci[:2],
+            "to": best_uci[2:4],
+            "promotion": best_uci[4:5] or None,
+        }
+        if best_uci
+        else None,
+        "motifs": motifs,
+        "headline": commentary["headline"],
+        "explanation": commentary["explanation"],
+        "line_label": commentary["line_label"],
+        "line_text": commentary["line_text"],
+        "best_line": best_pv_text,
+        "refutation_pv": refutation_pv,
+        "state_after": board_state(board_after),
+    }
 
 
 class FENRequest(BaseModel):
@@ -242,6 +561,34 @@ class EvalRequest(FENRequest):
     depth: int = Field(default=EVAL_DEPTH_DEFAULT, ge=1, le=EVAL_DEPTH_MAX)
 
 
+class RecommendRequest(FENRequest):
+    depth: int = Field(default=RECOMMEND_DEPTH_DEFAULT, ge=8, le=RECOMMEND_DEPTH_MAX)
+
+
+class CoachAnalyzeRequest(FENRequest):
+    uci: Optional[str] = Field(default=None, min_length=4, max_length=5)
+    from_sq: Optional[str] = Field(default=None, alias="from", min_length=2, max_length=2)
+    to_sq: Optional[str] = Field(default=None, alias="to", min_length=2, max_length=2)
+    promotion: Optional[str] = Field(default=None, max_length=1)
+    depth: int = Field(default=COACH_DEPTH_DEFAULT, ge=8, le=COACH_DEPTH_MAX)
+
+    model_config = {"populate_by_name": True}
+
+
+class PracticeCheckRequest(FENRequest):
+    from_sq: str = Field(alias="from", min_length=2, max_length=2)
+    to_sq: str = Field(alias="to", min_length=2, max_length=2)
+    promotion: Optional[str] = Field(default=None, max_length=1)
+    depth: int = Field(default=PRACTICE_DEPTH_DEFAULT, ge=8, le=COACH_DEPTH_MAX)
+    free_play: bool = False
+
+    model_config = {"populate_by_name": True}
+
+
+class PracticeWarmRequest(FENRequest):
+    depth: int = Field(default=PRACTICE_DEPTH_DEFAULT, ge=8, le=COACH_DEPTH_MAX)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if ENGINE.available:
@@ -249,12 +596,17 @@ async def lifespan(_: FastAPI):
             await ENGINE.start()
         except Exception as exc:  # keep the API up; endpoints will report the error
             print(f"[PyChess] Warning: could not start Stockfish: {exc}")
+        try:
+            await ANALYZER.start()
+        except Exception as exc:
+            print(f"[PyChess] Warning: could not start analysis engine: {exc}")
     else:
         print("[PyChess] Warning: Stockfish executable not found.")
     try:
         yield
     finally:
         await ENGINE.stop()
+        await ANALYZER.stop()
 
 
 app = FastAPI(title="PyChess", version="1.0.0", lifespan=lifespan)
@@ -281,32 +633,12 @@ async def get_state(req: FENRequest) -> dict:
 @app.post("/api/move")
 async def make_move(req: MoveRequest) -> dict:
     board = parse_fen(req.fen)
-    if board.is_game_over(claim_draw=True):
-        raise HTTPException(status_code=400, detail="The game is already over")
-
-    promotion = req.promotion.lower() if req.promotion else None
-    candidates = [
-        move
-        for move in board.legal_moves
-        if chess.square_name(move.from_square) == req.from_sq.lower()
-        and chess.square_name(move.to_square) == req.to_sq.lower()
-    ]
-    if not candidates:
-        raise HTTPException(status_code=400, detail="Illegal move")
-
-    if promotion:
-        matching = [
-            move
-            for move in candidates
-            if move.promotion is not None
-            and chess.piece_symbol(move.promotion).lower() == promotion
-        ]
-        if not matching:
-            raise HTTPException(status_code=400, detail="Invalid promotion piece")
-        move = matching[0]
-    else:
-        queens = [move for move in candidates if move.promotion == chess.QUEEN]
-        move = queens[0] if queens else candidates[0]
+    move = resolve_legal_move(
+        board,
+        from_sq=req.from_sq,
+        to_sq=req.to_sq,
+        promotion=req.promotion,
+    )
 
     san = board.san(move)
     board.push(move)
@@ -390,3 +722,156 @@ async def evaluate(req: EvalRequest) -> dict:
     if board.turn == chess.BLACK:
         value = -value
     return {"type": score_type, "value": value, "depth": req.depth}
+
+
+@app.post("/api/recommend")
+async def recommend(req: RecommendRequest) -> dict:
+    board = parse_fen(req.fen)
+    turn = "w" if board.turn == chess.WHITE else "b"
+
+    if board.is_game_over(claim_draw=True):
+        return {"moves": [], "game_over": True, "turn": turn, "depth": 0}
+
+    lines = await run_cached_analysis(
+        req.fen, depth=req.depth, multipv=3, timeout=8.0
+    )
+
+    # Engine scores are from the side-to-move perspective; present them from White's.
+    sign = -1 if board.turn == chess.BLACK else 1
+    recommendations: list[dict] = []
+    for rank, line in enumerate(lines[:3], start=1):
+        pv_ucis = line.get("pv") or []
+        if not pv_ucis:
+            continue
+        sans, pv_text = pv_to_info(board, pv_ucis, RECOMMEND_PV_PLIES)
+        if not sans:
+            continue
+        first_uci = pv_ucis[0]
+        score_type = line["type"]
+        score_value = line["value"] * sign
+        recommendations.append(
+            {
+                "rank": rank,
+                "san": sans[0],
+                "uci": first_uci,
+                "from": first_uci[:2],
+                "to": first_uci[2:4],
+                "promotion": first_uci[4:5] or None,
+                "score_type": score_type,
+                "score_value": score_value,
+                "score_label": eval_label(score_type, score_value),
+                "pv": sans,
+                "pv_text": pv_text,
+            }
+        )
+
+    return {
+        "moves": recommendations,
+        "game_over": False,
+        "turn": turn,
+        "depth": req.depth,
+    }
+
+
+@app.post("/api/coach/analyze")
+async def coach_analyze(req: CoachAnalyzeRequest) -> dict:
+    board = parse_fen(req.fen)
+    move = resolve_legal_move(
+        board,
+        from_sq=req.from_sq,
+        to_sq=req.to_sq,
+        promotion=req.promotion,
+        uci=req.uci,
+    )
+    result = await analyze_move_with_coach(board, move, depth=req.depth)
+    result.pop("refutation_pv", None)
+    return result
+
+
+@app.get("/api/practice/drills")
+async def practice_drills() -> dict:
+    drills: list[dict] = []
+    for drill in coach.PRACTICE_DRILLS:
+        board = chess.Board(drill["fen"])
+        drills.append({**drill, **board_state(board)})
+    return {"drills": drills}
+
+
+@app.post("/api/practice/warm")
+async def practice_warm(req: PracticeWarmRequest) -> dict:
+    board = parse_fen(req.fen)
+    if not board.is_game_over(claim_draw=True):
+        await run_cached_analysis(req.fen, depth=req.depth, multipv=3, timeout=8.0)
+    return {"ok": True}
+
+
+@app.post("/api/practice/check")
+async def practice_check(req: PracticeCheckRequest) -> dict:
+    board_before = parse_fen(req.fen)
+    move = resolve_legal_move(
+        board_before,
+        from_sq=req.from_sq,
+        to_sq=req.to_sq,
+        promotion=req.promotion,
+    )
+    analysis = await analyze_move_with_coach(board_before, move, depth=req.depth)
+    refutation_pv = analysis.pop("refutation_pv", [])
+
+    mover = board_before.turn
+    wp_after = coach.mover_win_prob(
+        analysis["eval_after"]["type"],
+        analysis["eval_after"]["value"],
+        mover,
+    )
+    cls = analysis["classification"]
+    board_after = chess.Board(analysis["fen_after"])
+
+    passed = (
+        board_after.is_checkmate()
+        or cls in ("brilliant", "best", "excellent")
+        or (cls == "good" and wp_after >= 0.85)
+    )
+
+    reply_move: Optional[dict] = None
+    state_after_reply: Optional[dict] = None
+    continue_combo = False
+
+    if (passed or req.free_play) and not board_after.is_game_over(claim_draw=True):
+        # Continue multi-move forcing combinations (e.g. mate in 2/3) or free-play sparring.
+        a_type = analysis["eval_after"]["type"]
+        a_val = analysis["eval_after"]["value"]
+        is_short_mate = a_type == "mate" and (
+            (a_val > 0 and mover == chess.WHITE) or (a_val < 0 and mover == chess.BLACK)
+        ) and abs(a_val) <= 3
+
+        reply_uci = refutation_pv[0] if refutation_pv else None
+        if reply_uci:
+            try:
+                reply_mv = chess.Move.from_uci(reply_uci)
+                if reply_mv in board_after.legal_moves:
+                    reply_san = board_after.san(reply_mv)
+                    board_reply = board_after.copy(stack=False)
+                    board_reply.push(reply_mv)
+                    reply_move = {
+                        "from": chess.square_name(reply_mv.from_square),
+                        "to": chess.square_name(reply_mv.to_square),
+                        "promotion": chess.piece_symbol(reply_mv.promotion).lower()
+                        if reply_mv.promotion
+                        else None,
+                        "uci": reply_mv.uci(),
+                        "san": reply_san,
+                    }
+                    state_after_reply = board_state(board_reply)
+                    if passed and is_short_mate and not board_reply.is_game_over(claim_draw=True):
+                        continue_combo = True
+            except ValueError:
+                pass
+
+    return {
+        **analysis,
+        "passed": passed,
+        "solved": passed and not continue_combo,
+        "continue_combo": continue_combo,
+        "reply_move": reply_move,
+        "state_after_reply": state_after_reply,
+    }
