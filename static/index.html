@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="PyChess — play chess against Stockfish 13 with live evaluation.">
+  <title>PyChess · Stockfish 13</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%238fc25a'/%3E%3Ctext x='50' y='74' font-size='68' text-anchor='middle'%3E%E2%99%9E%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="backdrop"></div>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">♞</span>
+        <div class="brand-text">
+          <strong>PyChess</strong>
+          <small>Stockfish 13</small>
+        </div>
+      </div>
+      <div class="controls">
+        <label class="field">
+          <span>Time</span>
+          <select id="time-select">
+            <option value="1+0">1 min</option>
+            <option value="3+0">3 min</option>
+            <option value="3+2">3 | 2</option>
+            <option value="5+0">5 min</option>
+            <option value="10+0" selected>10 min</option>
+            <option value="10+5">10 | 5</option>
+            <option value="15+10">15 | 10</option>
+            <option value="unlimited">Unlimited</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Play as</span>
+          <select id="side-select">
+            <option value="w" selected>White</option>
+            <option value="b">Black</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Level</span>
+          <select id="level-select">
+            <option value="easy">Easy</option>
+            <option value="medium" selected>Medium</option>
+            <option value="hard">Hard</option>
+            <option value="max">Maximum</option>
+          </select>
+        </label>
+        <button id="new-game" class="btn primary" type="button">New Game</button>
+        <button id="flip-board" class="btn icon" type="button" title="Flip board" aria-label="Flip board">⇅</button>
+      </div>
+    </header>
+
+    <main class="game">
+      <aside class="eval-column" aria-label="Engine evaluation">
+        <div class="eval-bar" id="eval-bar">
+          <div class="eval-fill" id="eval-fill"></div>
+          <div class="eval-mid"></div>
+        </div>
+        <div class="eval-value" id="eval-value">0.00</div>
+      </aside>
+
+      <section class="board-column">
+        <div class="player-strip" id="top-strip">
+          <div class="player-info">
+            <span class="avatar" id="top-avatar">♚</span>
+            <div class="player-text">
+              <div class="player-name" id="top-name">Stockfish 13</div>
+              <div class="player-sub" id="top-sub">Level: Medium</div>
+            </div>
+          </div>
+          <div class="clock" id="top-clock">10:00</div>
+        </div>
+
+        <div class="board-shell">
+          <div class="board" id="board" aria-label="Chessboard"></div>
+
+          <div class="promotion" id="promotion" hidden>
+            <div class="promotion-card">
+              <div class="promotion-title">Promote to</div>
+              <div class="promotion-options" id="promotion-options"></div>
+            </div>
+          </div>
+
+          <div class="game-over" id="game-over" hidden>
+            <div class="game-over-card">
+              <div class="game-over-kicker">Game over</div>
+              <div class="game-over-title" id="game-over-title">Checkmate</div>
+              <div class="game-over-sub" id="game-over-sub">White wins</div>
+              <button class="btn primary" id="rematch" type="button">New Game</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="player-strip" id="bottom-strip">
+          <div class="player-info">
+            <span class="avatar" id="bottom-avatar">♔</span>
+            <div class="player-text">
+              <div class="player-name" id="bottom-name">You</div>
+              <div class="player-sub" id="bottom-sub">Playing White</div>
+            </div>
+          </div>
+          <div class="clock" id="bottom-clock">10:00</div>
+        </div>
+      </section>
+
+      <aside class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Moves</span>
+          <span class="status-pill" id="status-pill">Ready</span>
+        </div>
+        <div class="moves" id="moves">
+          <div class="moves-empty">No moves yet</div>
+        </div>
+        <div class="panel-footer">
+          <div class="eval-line">
+            <span>Evaluation</span>
+            <strong id="eval-detail">0.00</strong>
+          </div>
+          <div class="hint" id="hint">Click a piece, then a highlighted square to move.</div>
+        </div>
+      </aside>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
