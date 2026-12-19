@@ -78,6 +78,7 @@ def find_engine() -> Optional[str]:
         BASE_DIR / "stockfish_13" / "stockfish_13_linux_x64",
         BASE_DIR / "stockfish_13" / "sf_13" / "src" / "stockfish",
         BASE_DIR / "stockfish",
+        *sorted((BASE_DIR / "stockfish_13").glob("stockfish*")),
     ]
     for candidate in unix_candidates:
         if _is_usable_binary(candidate):
