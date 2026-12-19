@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
+import platform
 import re
 import shutil
 from collections import OrderedDict
@@ -38,16 +40,61 @@ PRACTICE_DEPTH_DEFAULT = 12
 ANALYSIS_CACHE_MAX = 256
 
 
+def _is_usable_binary(path: Path) -> bool:
+    """Return True if ``path`` looks like a runnable binary for the current OS."""
+    if not path.is_file():
+        return False
+    if os.name != "nt":
+        if path.suffix.lower() == ".exe":
+            return False
+        if not os.access(path, os.X_OK):
+            try:
+                path.chmod(path.stat().st_mode | 0o111)
+            except OSError:
+                return False
+        return os.access(path, os.X_OK)
+    return True
+
+
 def find_engine() -> Optional[str]:
     env_path = os.environ.get("STOCKFISH_PATH")
-    if env_path and Path(env_path).is_file():
-        return str(Path(env_path).resolve())
-    if DEFAULT_ENGINE.is_file():
-        return str(DEFAULT_ENGINE)
-    for name in ("stockfish", "stockfish.exe", "stockfish_13_win_x64.exe"):
-        found = shutil.which(name)
-        if found:
-            return found
+    if env_path:
+        candidate = Path(env_path).expanduser()
+        if _is_usable_binary(candidate):
+            return str(candidate.resolve())
+
+    if os.name == "nt":
+        if _is_usable_binary(DEFAULT_ENGINE):
+            return str(DEFAULT_ENGINE)
+        for name in ("stockfish", "stockfish.exe", "stockfish_13_win_x64.exe"):
+            found = shutil.which(name)
+            if found:
+                return found
+        return None
+
+    # On Linux/macOS, never select the bundled Windows .exe (which raises Exec format error).
+    unix_candidates = [
+        BASE_DIR / "stockfish_13" / "stockfish",
+        BASE_DIR / "stockfish_13" / "stockfish_13_linux_x64",
+        BASE_DIR / "stockfish_13" / "sf_13" / "src" / "stockfish",
+        BASE_DIR / "stockfish",
+    ]
+    for candidate in unix_candidates:
+        if _is_usable_binary(candidate):
+            return str(candidate)
+
+    found = shutil.which("stockfish")
+    if found and _is_usable_binary(Path(found)):
+        return found
+
+    for system_path in (
+        Path("/usr/games/stockfish"),
+        Path("/usr/local/bin/stockfish"),
+        Path("/usr/bin/stockfish"),
+        Path("/opt/homebrew/bin/stockfish"),
+    ):
+        if _is_usable_binary(system_path):
+            return str(system_path)
     return None
 
 
@@ -62,7 +109,7 @@ class Stockfish:
 
     @property
     def available(self) -> bool:
-        return bool(self.path and Path(self.path).is_file())
+        return bool(self.path and _is_usable_binary(Path(self.path)))
 
     async def _send(self, command: str) -> None:
         assert self.proc is not None and self.proc.stdin is not None
@@ -81,12 +128,20 @@ class Stockfish:
             return
         if not self.available:
             raise RuntimeError("Stockfish executable was not found")
-        self.proc = await asyncio.create_subprocess_exec(
-            self.path,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                self.path,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ENOEXEC:
+                raise RuntimeError(
+                    f"Exec format error running '{self.path}' on {platform.system()} ({platform.machine()}). "
+                    "Install a native Stockfish binary (e.g. `apt install stockfish`) or set STOCKFISH_PATH."
+                ) from exc
+            raise
         self.options = {}
         await self._send("uci")
         while True:
