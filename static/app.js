@@ -88,6 +88,7 @@
   const state = {
     mode: "game", // "game" | "practice"
     activeTab: "moves", // "moves" | "coach" | "practice"
+    engineMode: "native", // "native" | "wasm" (auto-detected via /api/health)
 
     fen: START_FEN,
     turn: "w",
@@ -139,6 +140,176 @@
   let recommendSeq = 0;
   let rightDrag = null;
   let pendingAnimations = [];
+
+  /* ------------------------------------------------------------------ */
+  /* Browser Stockfish WASM fallback (used on serverless hosts like Vercel) */
+  /* ------------------------------------------------------------------ */
+
+  const wasmSupported =
+    typeof WebAssembly === "object" &&
+    WebAssembly.validate(
+      Uint8Array.of(0x0, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
+    );
+  const WASM_WORKER_URL = wasmSupported
+    ? "/static/vendor/stockfish.wasm.js"
+    : "/static/vendor/stockfish.js";
+  const wasmAnalysisCache = new Map();
+
+  class WasmStockfish {
+    constructor() {
+      this.worker = null;
+      this.readyPromise = null;
+      this.queue = Promise.resolve();
+      this.options = {};
+      this.listener = null;
+    }
+
+    init() {
+      if (this.readyPromise) return this.readyPromise;
+      this.readyPromise = new Promise((resolve, reject) => {
+        try {
+          const worker = new Worker(WASM_WORKER_URL);
+          this.worker = worker;
+          const onMsg = (ev) => {
+            const line = String(ev.data || "").trim();
+            if (!line) return;
+            if (this.listener) this.listener(line);
+            if (line === "uciok") {
+              worker.postMessage("isready");
+            } else if (line === "readyok") {
+              resolve();
+            }
+          };
+          worker.addEventListener("message", onMsg);
+          worker.addEventListener("error", (err) => {
+            reject(new Error(err.message || "Failed to load browser Stockfish worker"));
+          });
+          worker.postMessage("uci");
+        } catch (err) {
+          reject(err);
+        }
+      });
+      return this.readyPromise;
+    }
+
+    run(fen, { skill = 20, multipv = 1, depth = 11, timeoutMs = 4000 } = {}) {
+      const task = async () => {
+        await this.init();
+        const worker = this.worker;
+
+        const wanted = {
+          MultiPV: Math.max(1, Math.min(5, multipv)),
+          "Skill Level": Math.max(0, Math.min(20, skill)),
+        };
+        for (const [name, val] of Object.entries(wanted)) {
+          if (this.options[name] !== val) {
+            worker.postMessage(`setoption name ${name} value ${val}`);
+            this.options[name] = val;
+          }
+        }
+
+        return new Promise((resolve) => {
+          const slots = new Map();
+          let settled = false;
+          let timer = null;
+
+          const finish = (bestmove) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            this.listener = null;
+            const lines = Array.from(slots.keys())
+              .sort((a, b) => a - b)
+              .map((idx) => slots.get(idx))
+              .filter((entry) => entry.type && entry.pv.length > 0);
+            resolve({ bestmove, lines });
+          };
+
+          this.listener = (line) => {
+            if (line.startsWith("info ")) {
+              const mpvMatch = line.match(/\bmultipv (\d+)/);
+              const mpv = mpvMatch ? Number(mpvMatch[1]) : 1;
+              let entry = slots.get(mpv);
+              if (!entry) {
+                entry = { type: null, value: null, pv: [] };
+                slots.set(mpv, entry);
+              }
+              const scoreMatch = line.match(/\bscore (cp|mate) (-?\d+)/);
+              if (scoreMatch) {
+                entry.type = scoreMatch[1];
+                entry.value = Number(scoreMatch[2]);
+              }
+              const pvMatch = line.match(
+                /\bpv ([a-h][1-8][a-h][1-8][qrbn]?(?: [a-h][1-8][a-h][1-8][qrbn]?)*)/
+              );
+              if (pvMatch) {
+                entry.pv = pvMatch[1].split(" ");
+              }
+            } else if (line.startsWith("bestmove")) {
+              const parts = line.split(/\s+/);
+              finish(parts[1] || null);
+            }
+          };
+
+          timer = setTimeout(() => {
+            if (!settled) worker.postMessage("stop");
+          }, timeoutMs);
+
+          worker.postMessage(`position fen ${fen}`);
+          worker.postMessage(`go depth ${Math.max(1, depth)}`);
+        });
+      };
+
+      const chained = this.queue.then(task, task);
+      this.queue = chained.catch(() => {});
+      return chained;
+    }
+  }
+
+  const wasmEngine = new WasmStockfish();
+  const wasmAnalyzer = new WasmStockfish();
+
+  function eloToSkill(elo) {
+    return Math.max(0, Math.min(20, Math.round(((elo - ELO_MIN) / (ELO_MAX - ELO_MIN)) * 20)));
+  }
+
+  async function wasmCachedAnalysis(fen, { depth = 11, multipv = 3, timeoutMs = 2500 } = {}) {
+    const key = `${fen.trim()}|${depth}|${multipv}`;
+    if (wasmAnalysisCache.has(key)) {
+      const hit = wasmAnalysisCache.get(key);
+      wasmAnalysisCache.delete(key);
+      wasmAnalysisCache.set(key, hit);
+      return hit;
+    }
+    const { lines } = await wasmAnalyzer.run(fen, {
+      skill: 20,
+      multipv,
+      depth,
+      timeoutMs,
+    });
+    wasmAnalysisCache.set(key, lines);
+    if (wasmAnalysisCache.size > 200) {
+      const oldest = wasmAnalysisCache.keys().next().value;
+      wasmAnalysisCache.delete(oldest);
+    }
+    return lines;
+  }
+
+  async function detectEngineMode() {
+    try {
+      const health = await api("/api/health", null, "GET");
+      state.engineMode = health && health.available ? "native" : "wasm";
+    } catch (err) {
+      state.engineMode = "wasm";
+    }
+    if (state.engineMode === "wasm") {
+      // Warm up Web Workers silently in the background.
+      wasmEngine.init().catch(() => {});
+      wasmAnalyzer.init().catch(() => {});
+    }
+  }
+
+  const engineModeReady = detectEngineMode();
 
   /* ------------------------------------------------------------------ */
   /* Helpers                                                             */
@@ -1282,10 +1453,25 @@
     renderRecommender();
 
     try {
-      const res = await api("/api/recommend", {
-        fen,
-        depth: state.recDepth,
-      });
+      let res;
+      if (state.engineMode === "wasm") {
+        const wasmDepth = Math.min(12, state.recDepth);
+        const lines = await wasmCachedAnalysis(fen, {
+          depth: wasmDepth,
+          multipv: 3,
+          timeoutMs: 2500,
+        });
+        res = await api("/api/recommend/format", {
+          fen,
+          lines,
+          depth: wasmDepth,
+        });
+      } else {
+        res = await api("/api/recommend", {
+          fen,
+          depth: state.recDepth,
+        });
+      }
       if (seq !== recommendSeq || token !== state.gameToken) return;
       state.recLoading = false;
       state.recMoves = res.moves || [];
@@ -1313,12 +1499,49 @@
     }
 
     try {
-      const res = await api("/api/coach/analyze", {
-        fen: entry.fenBefore,
-        from: entry.move.from,
-        to: entry.move.to,
-        promotion: entry.move.promotion,
-      });
+      let res;
+      if (state.engineMode === "wasm") {
+        const linesBefore = await wasmCachedAnalysis(entry.fenBefore, {
+          depth: 11,
+          multipv: 3,
+          timeoutMs: 2200,
+        });
+        const bestPv = (linesBefore[0] && linesBefore[0].pv) || [];
+        const bestUci = bestPv[0] || null;
+        let fenAfter = entry.fenAfter;
+        if (!fenAfter) {
+          const mvRes = await api("/api/move", {
+            fen: entry.fenBefore,
+            from: entry.move.from,
+            to: entry.move.to,
+            promotion: entry.move.promotion,
+          });
+          fenAfter = mvRes.fen;
+        }
+        let linesAfter = null;
+        if (!(entry.move.uci === bestUci && bestPv.length >= 2)) {
+          linesAfter = await wasmCachedAnalysis(fenAfter, {
+            depth: 10,
+            multipv: 1,
+            timeoutMs: 1800,
+          });
+        }
+        res = await api("/api/coach/analyze_lines", {
+          fen: entry.fenBefore,
+          from: entry.move.from,
+          to: entry.move.to,
+          promotion: entry.move.promotion,
+          lines_before: linesBefore,
+          lines_after: linesAfter,
+        });
+      } else {
+        res = await api("/api/coach/analyze", {
+          fen: entry.fenBefore,
+          from: entry.move.from,
+          to: entry.move.to,
+          promotion: entry.move.promotion,
+        });
+      }
       const expectedToken =
         state.mode === "practice" && state.gameSnapshot
           ? state.gameSnapshot.originToken
@@ -1428,6 +1651,7 @@
           san: move.san,
           color: moverColor,
           fenBefore,
+          fenAfter: res.fen,
           move,
         });
         onMoveApplied(moverColor);
@@ -1549,10 +1773,31 @@
     updateStatus();
 
     try {
-      const res = await api("/api/engine/move", {
-        fen: fenBefore,
-        elo: state.elo,
-      });
+      let res;
+      if (state.engineMode === "wasm") {
+        const { bestmove } = await wasmEngine.run(fenBefore, {
+          skill: eloToSkill(state.elo),
+          multipv: 1,
+          depth: 11,
+          timeoutMs: 2500,
+        });
+        const chosen =
+          bestmove && bestmove !== "(none)" && state.legal.includes(bestmove)
+            ? bestmove
+            : state.legal[0];
+        if (!chosen) throw new Error("No legal moves available");
+        res = await api("/api/move", {
+          fen: fenBefore,
+          from: chosen.slice(0, 2),
+          to: chosen.slice(2, 4),
+          promotion: chosen[4] || null,
+        });
+      } else {
+        res = await api("/api/engine/move", {
+          fen: fenBefore,
+          elo: state.elo,
+        });
+      }
       if (token !== state.gameToken || state.mode !== "game") return;
       if (state.gameOver) {
         state.thinking = false;
@@ -1578,7 +1823,24 @@
     const seq = (evalSeq += 1);
     const fen = state.fen;
     try {
-      const res = await api("/api/evaluate", { fen });
+      let res;
+      if (state.engineMode === "wasm") {
+        if (state.gameOver) {
+          res = await api("/api/evaluate", { fen, depth: 1 });
+        } else {
+          const lines = await wasmCachedAnalysis(fen, {
+            depth: 10,
+            multipv: 1,
+            timeoutMs: 2000,
+          });
+          const top = lines[0] || { type: "cp", value: 0 };
+          const turn = fen.split(" ")[1] || "w";
+          const val = turn === "b" ? -top.value : top.value;
+          res = { type: top.type, value: val };
+        }
+      } else {
+        res = await api("/api/evaluate", { fen });
+      }
       if (seq !== evalSeq || token !== state.gameToken) return;
       state.eval = { type: res.type, value: res.value };
       updateEvalUI();
@@ -1693,7 +1955,7 @@
     renderAll();
     requestEval(token);
     if (!state.gameOver) {
-      api("/api/practice/warm", { fen: state.fen }).catch(() => {});
+      warmPracticePosition(state.fen);
     }
     if (config.kind === "free") {
       requestRecommend(token);
@@ -1926,12 +2188,20 @@
       const { replyMove, stateAfterReply } = p.pendingReply;
       p.pendingReply = null;
       applyState(stateAfterReply, replyMove, opposite(p.moverColor));
-      api("/api/practice/warm", { fen: stateAfterReply.fen }).catch(() => {});
+      warmPracticePosition(stateAfterReply.fen);
     } else {
       p.moverColor = state.turn;
       renderAll();
     }
     requestRecommend(state.gameToken);
+  }
+
+  function warmPracticePosition(fen) {
+    if (state.engineMode === "wasm") {
+      wasmCachedAnalysis(fen, { depth: 11, multipv: 3, timeoutMs: 2200 }).catch(() => {});
+    } else {
+      api("/api/practice/warm", { fen }).catch(() => {});
+    }
   }
 
   async function ensurePracticeBestMove(token) {
@@ -1940,7 +2210,17 @@
     if (p.cachedSolution && p.cachedSolution.fen === state.fen) {
       return p.cachedSolution.move;
     }
-    const res = await api("/api/recommend", { fen: state.fen, depth: 14 });
+    let res;
+    if (state.engineMode === "wasm") {
+      const lines = await wasmCachedAnalysis(state.fen, {
+        depth: 11,
+        multipv: 3,
+        timeoutMs: 2500,
+      });
+      res = await api("/api/recommend/format", { fen: state.fen, lines, depth: 11 });
+    } else {
+      res = await api("/api/recommend", { fen: state.fen, depth: 14 });
+    }
     if (token !== state.gameToken || state.mode !== "practice") return null;
     const top = res.moves && res.moves[0];
     if (top) {
@@ -2043,13 +2323,41 @@
       updateStatus();
 
       const checkStartedAt = performance.now();
-      const res = await api("/api/practice/check", {
-        fen: fenBefore,
-        from,
-        to,
-        promotion,
-        free_play: p.kind === "free",
-      });
+      let res;
+      if (state.engineMode === "wasm") {
+        const linesBefore = await wasmCachedAnalysis(fenBefore, {
+          depth: 11,
+          multipv: 3,
+          timeoutMs: 2200,
+        });
+        const bestPv = (linesBefore[0] && linesBefore[0].pv) || [];
+        const bestUci = bestPv[0] || null;
+        let linesAfter = null;
+        if (!moveRes.game_over && !(moveRes.move.uci === bestUci && bestPv.length >= 2)) {
+          linesAfter = await wasmCachedAnalysis(moveRes.fen, {
+            depth: 10,
+            multipv: 1,
+            timeoutMs: 1800,
+          });
+        }
+        res = await api("/api/practice/check_lines", {
+          fen: fenBefore,
+          from,
+          to,
+          promotion,
+          free_play: p.kind === "free",
+          lines_before: linesBefore,
+          lines_after: linesAfter,
+        });
+      } else {
+        res = await api("/api/practice/check", {
+          fen: fenBefore,
+          from,
+          to,
+          promotion,
+          free_play: p.kind === "free",
+        });
+      }
       if (token !== state.gameToken || state.mode !== "practice") return;
 
       state.thinking = false;
@@ -2098,7 +2406,7 @@
               renderPracticeTab();
               updateStatus();
             } else {
-              api("/api/practice/warm", { fen: res.state_after_reply.fen }).catch(() => {});
+              warmPracticePosition(res.state_after_reply.fen);
               requestRecommend(token);
             }
           }, waitMs);
@@ -2135,7 +2443,7 @@
               opposite(p.moverColor)
             );
             p.goal = `Opponent played ${res.reply_move.san}. Finish the combination!`;
-            api("/api/practice/warm", { fen: res.state_after_reply.fen }).catch(() => {});
+            warmPracticePosition(res.state_after_reply.fen);
             renderPracticeTab();
             updateStatus();
           }, waitMs);
@@ -2261,6 +2569,7 @@
     renderAll();
 
     try {
+      await engineModeReady;
       const res = await api("/api/state", { fen: START_FEN });
       if (token !== state.gameToken) return;
       applyState(res, null, null);

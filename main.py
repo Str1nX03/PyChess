@@ -445,26 +445,22 @@ def terminal_eval(board: chess.Board) -> Optional[tuple[str, int]]:
     return None
 
 
-async def analyze_move_with_coach(
+def build_coach_analysis(
     board_before: chess.Board,
     move: chess.Move,
-    *,
-    depth: int = COACH_DEPTH_DEFAULT,
+    lines_before: list[dict],
+    lines_after: Optional[list[dict]] = None,
 ) -> dict:
-    """Evaluate a played move against MultiPV engine lines and generate coach commentary."""
+    """Build Coach classification and commentary from pre-computed engine lines."""
     mover = board_before.turn
     sign_before = -1 if mover == chess.BLACK else 1
     fen_before = board_before.fen()
     played_uci = move.uci()
     played_san = board_before.san(move)
 
-    lines_before = await run_cached_analysis(
-        fen_before, depth=depth, multipv=3, timeout=10.0
-    )
-
     if lines_before:
         top = lines_before[0]
-        eval_before = (top["type"], top["value"] * sign_before)
+        eval_before = (top["type"], int(top["value"]) * sign_before)
         best_pv = list(top.get("pv") or [])
         best_uci = best_pv[0] if best_pv else None
     else:
@@ -475,7 +471,7 @@ async def analyze_move_with_coach(
     second_eval: Optional[tuple[str, int]] = None
     if len(lines_before) > 1 and lines_before[1].get("type") is not None:
         sec = lines_before[1]
-        second_eval = (sec["type"], sec["value"] * sign_before)
+        second_eval = (sec["type"], int(sec["value"]) * sign_before)
 
     best_san: Optional[str] = None
     best_pv_text = ""
@@ -491,21 +487,16 @@ async def analyze_move_with_coach(
     refutation_pv: list[str] = []
     if term is not None:
         eval_after = term
+    elif lines_after:
+        sign_after = -1 if board_after.turn == chess.BLACK else 1
+        after_top = lines_after[0]
+        eval_after = (after_top["type"], int(after_top["value"]) * sign_after)
+        refutation_pv = list(after_top.get("pv") or [])
     elif played_uci == best_uci and len(best_pv) >= 2:
-        # Engine already searched the top move; reuse its continuation unless a sacrifice needs verification.
         eval_after = eval_before
         refutation_pv = best_pv[1:]
     else:
-        lines_after = await run_cached_analysis(
-            fen_after, depth=min(depth, COACH_DEPTH_DEFAULT), multipv=1, timeout=8.0
-        )
-        sign_after = -1 if board_after.turn == chess.BLACK else 1
-        if lines_after:
-            after_top = lines_after[0]
-            eval_after = (after_top["type"], after_top["value"] * sign_after)
-            refutation_pv = list(after_top.get("pv") or [])
-        else:
-            eval_after = ("cp", 0)
+        eval_after = ("cp", 0)
 
     _, refutation_pv_text = (
         pv_to_info(board_after, refutation_pv, RECOMMEND_PV_PLIES)
@@ -530,7 +521,6 @@ async def analyze_move_with_coach(
         motifs=motifs,
     )
 
-    # For brilliant sacrifice candidates where we reused best_pv, double-check material capture on refutation_pv.
     commentary = coach.build_commentary(
         board_before=board_before,
         move=move,
@@ -597,6 +587,148 @@ async def analyze_move_with_coach(
     }
 
 
+async def analyze_move_with_coach(
+    board_before: chess.Board,
+    move: chess.Move,
+    *,
+    depth: int = COACH_DEPTH_DEFAULT,
+) -> dict:
+    """Evaluate a played move against MultiPV engine lines and generate coach commentary."""
+    fen_before = board_before.fen()
+    played_uci = move.uci()
+    lines_before = await run_cached_analysis(
+        fen_before, depth=depth, multipv=3, timeout=10.0
+    )
+
+    best_pv = list(lines_before[0].get("pv") or []) if lines_before else []
+    best_uci = best_pv[0] if best_pv else None
+
+    board_after = board_before.copy(stack=False)
+    board_after.push(move)
+    term = terminal_eval(board_after)
+
+    lines_after: Optional[list[dict]] = None
+    if term is None and not (played_uci == best_uci and len(best_pv) >= 2):
+        lines_after = await run_cached_analysis(
+            board_after.fen(),
+            depth=min(depth, COACH_DEPTH_DEFAULT),
+            multipv=1,
+            timeout=8.0,
+        )
+
+    return build_coach_analysis(board_before, move, lines_before, lines_after)
+
+
+def format_recommendations(
+    board: chess.Board, lines: list[dict], depth: int
+) -> dict:
+    """Convert raw MultiPV engine lines into White-perspective SAN recommendations."""
+    turn = "w" if board.turn == chess.WHITE else "b"
+    if board.is_game_over(claim_draw=True):
+        return {"moves": [], "game_over": True, "turn": turn, "depth": 0}
+
+    sign = -1 if board.turn == chess.BLACK else 1
+    recommendations: list[dict] = []
+    for rank, line in enumerate(lines[:3], start=1):
+        pv_ucis = line.get("pv") or []
+        if not pv_ucis or line.get("type") is None or line.get("value") is None:
+            continue
+        sans, pv_text = pv_to_info(board, pv_ucis, RECOMMEND_PV_PLIES)
+        if not sans:
+            continue
+        first_uci = pv_ucis[0]
+        score_type = str(line["type"])
+        score_value = int(line["value"]) * sign
+        recommendations.append(
+            {
+                "rank": rank,
+                "san": sans[0],
+                "uci": first_uci,
+                "from": first_uci[:2],
+                "to": first_uci[2:4],
+                "promotion": first_uci[4:5] or None,
+                "score_type": score_type,
+                "score_value": score_value,
+                "score_label": eval_label(score_type, score_value),
+                "pv": sans,
+                "pv_text": pv_text,
+            }
+        )
+
+    return {
+        "moves": recommendations,
+        "game_over": False,
+        "turn": turn,
+        "depth": depth,
+    }
+
+
+def grade_practice_analysis(
+    board_before: chess.Board, analysis: dict, free_play: bool
+) -> dict:
+    """Grade a Coach analysis response for Practice mode and include opponent reply."""
+    refutation_pv = analysis.pop("refutation_pv", [])
+    mover = board_before.turn
+    wp_after = coach.mover_win_prob(
+        analysis["eval_after"]["type"],
+        analysis["eval_after"]["value"],
+        mover,
+    )
+    cls = analysis["classification"]
+    board_after = chess.Board(analysis["fen_after"])
+
+    passed = (
+        board_after.is_checkmate()
+        or cls in ("brilliant", "best", "excellent")
+        or (cls == "good" and wp_after >= 0.85)
+    )
+
+    reply_move: Optional[dict] = None
+    state_after_reply: Optional[dict] = None
+    continue_combo = False
+
+    if (passed or free_play) and not board_after.is_game_over(claim_draw=True):
+        a_type = analysis["eval_after"]["type"]
+        a_val = analysis["eval_after"]["value"]
+        is_short_mate = (
+            a_type == "mate"
+            and ((a_val > 0 and mover == chess.WHITE) or (a_val < 0 and mover == chess.BLACK))
+            and abs(a_val) <= 3
+        )
+
+        reply_uci = refutation_pv[0] if refutation_pv else None
+        if reply_uci:
+            try:
+                reply_mv = chess.Move.from_uci(reply_uci)
+                if reply_mv in board_after.legal_moves:
+                    reply_san = board_after.san(reply_mv)
+                    board_reply = board_after.copy(stack=False)
+                    board_reply.push(reply_mv)
+                    reply_move = {
+                        "from": chess.square_name(reply_mv.from_square),
+                        "to": chess.square_name(reply_mv.to_square),
+                        "promotion": chess.piece_symbol(reply_mv.promotion).lower()
+                        if reply_mv.promotion
+                        else None,
+                        "uci": reply_mv.uci(),
+                        "san": reply_san,
+                    }
+                    state_after_reply = board_state(board_reply)
+                    if passed and is_short_mate and not board_reply.is_game_over(claim_draw=True):
+                        continue_combo = True
+            except ValueError:
+                pass
+
+    return {
+        **analysis,
+        "passed": passed,
+        "solved": passed and not continue_combo,
+        "continue_combo": continue_combo,
+        "reply_move": reply_move,
+        "state_after_reply": state_after_reply,
+    }
+
+
 class FENRequest(BaseModel):
     fen: str = Field(min_length=10, max_length=200)
 
@@ -645,6 +777,39 @@ class PracticeWarmRequest(FENRequest):
     depth: int = Field(default=PRACTICE_DEPTH_DEFAULT, ge=8, le=COACH_DEPTH_MAX)
 
 
+class EngineLinePayload(BaseModel):
+    type: str = Field(pattern="^(cp|mate)$")
+    value: int
+    pv: list[str] = Field(default_factory=list)
+
+
+class RecommendFormatRequest(FENRequest):
+    lines: list[EngineLinePayload] = Field(default_factory=list)
+    depth: int = Field(default=12, ge=1, le=20)
+
+
+class CoachLinesRequest(FENRequest):
+    uci: Optional[str] = Field(default=None, min_length=4, max_length=5)
+    from_sq: Optional[str] = Field(default=None, alias="from", min_length=2, max_length=2)
+    to_sq: Optional[str] = Field(default=None, alias="to", min_length=2, max_length=2)
+    promotion: Optional[str] = Field(default=None, max_length=1)
+    lines_before: list[EngineLinePayload] = Field(default_factory=list)
+    lines_after: Optional[list[EngineLinePayload]] = None
+
+    model_config = {"populate_by_name": True}
+
+
+class PracticeLinesRequest(FENRequest):
+    from_sq: str = Field(alias="from", min_length=2, max_length=2)
+    to_sq: str = Field(alias="to", min_length=2, max_length=2)
+    promotion: Optional[str] = Field(default=None, max_length=1)
+    free_play: bool = False
+    lines_before: list[EngineLinePayload] = Field(default_factory=list)
+    lines_after: Optional[list[EngineLinePayload]] = None
+
+    model_config = {"populate_by_name": True}
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if ENGINE.available:
@@ -677,8 +842,23 @@ async def index() -> FileResponse:
 
 @app.get("/api/health")
 async def health() -> dict:
-    await require_engine()
-    return {"status": "ok", "engine": "Stockfish 13", "available": True}
+    if ENGINE.available:
+        try:
+            await require_engine()
+            return {
+                "status": "ok",
+                "engine": "Stockfish 13",
+                "available": True,
+                "mode": "native",
+            }
+        except HTTPException:
+            pass
+    return {
+        "status": "ok",
+        "engine": "Stockfish WASM",
+        "available": False,
+        "mode": "wasm",
+    }
 
 
 @app.post("/api/state")
@@ -783,50 +963,20 @@ async def evaluate(req: EvalRequest) -> dict:
 @app.post("/api/recommend")
 async def recommend(req: RecommendRequest) -> dict:
     board = parse_fen(req.fen)
-    turn = "w" if board.turn == chess.WHITE else "b"
-
     if board.is_game_over(claim_draw=True):
-        return {"moves": [], "game_over": True, "turn": turn, "depth": 0}
+        return format_recommendations(board, [], 0)
 
     lines = await run_cached_analysis(
         req.fen, depth=req.depth, multipv=3, timeout=8.0
     )
+    return format_recommendations(board, lines, req.depth)
 
-    # Engine scores are from the side-to-move perspective; present them from White's.
-    sign = -1 if board.turn == chess.BLACK else 1
-    recommendations: list[dict] = []
-    for rank, line in enumerate(lines[:3], start=1):
-        pv_ucis = line.get("pv") or []
-        if not pv_ucis:
-            continue
-        sans, pv_text = pv_to_info(board, pv_ucis, RECOMMEND_PV_PLIES)
-        if not sans:
-            continue
-        first_uci = pv_ucis[0]
-        score_type = line["type"]
-        score_value = line["value"] * sign
-        recommendations.append(
-            {
-                "rank": rank,
-                "san": sans[0],
-                "uci": first_uci,
-                "from": first_uci[:2],
-                "to": first_uci[2:4],
-                "promotion": first_uci[4:5] or None,
-                "score_type": score_type,
-                "score_value": score_value,
-                "score_label": eval_label(score_type, score_value),
-                "pv": sans,
-                "pv_text": pv_text,
-            }
-        )
 
-    return {
-        "moves": recommendations,
-        "game_over": False,
-        "turn": turn,
-        "depth": req.depth,
-    }
+@app.post("/api/recommend/format")
+async def recommend_format(req: RecommendFormatRequest) -> dict:
+    board = parse_fen(req.fen)
+    raw_lines = [line.model_dump() for line in req.lines]
+    return format_recommendations(board, raw_lines, req.depth)
 
 
 @app.post("/api/coach/analyze")
@@ -844,6 +994,27 @@ async def coach_analyze(req: CoachAnalyzeRequest) -> dict:
     return result
 
 
+@app.post("/api/coach/analyze_lines")
+async def coach_analyze_lines(req: CoachLinesRequest) -> dict:
+    board = parse_fen(req.fen)
+    move = resolve_legal_move(
+        board,
+        from_sq=req.from_sq,
+        to_sq=req.to_sq,
+        promotion=req.promotion,
+        uci=req.uci,
+    )
+    lines_before = [line.model_dump() for line in req.lines_before]
+    lines_after = (
+        [line.model_dump() for line in req.lines_after]
+        if req.lines_after is not None
+        else None
+    )
+    result = build_coach_analysis(board, move, lines_before, lines_after)
+    result.pop("refutation_pv", None)
+    return result
+
+
 @app.get("/api/practice/drills")
 async def practice_drills() -> dict:
     drills: list[dict] = []
@@ -856,7 +1027,7 @@ async def practice_drills() -> dict:
 @app.post("/api/practice/warm")
 async def practice_warm(req: PracticeWarmRequest) -> dict:
     board = parse_fen(req.fen)
-    if not board.is_game_over(claim_draw=True):
+    if ENGINE.available and not board.is_game_over(claim_draw=True):
         await run_cached_analysis(req.fen, depth=req.depth, multipv=3, timeout=8.0)
     return {"ok": True}
 
@@ -871,63 +1042,23 @@ async def practice_check(req: PracticeCheckRequest) -> dict:
         promotion=req.promotion,
     )
     analysis = await analyze_move_with_coach(board_before, move, depth=req.depth)
-    refutation_pv = analysis.pop("refutation_pv", [])
+    return grade_practice_analysis(board_before, analysis, req.free_play)
 
-    mover = board_before.turn
-    wp_after = coach.mover_win_prob(
-        analysis["eval_after"]["type"],
-        analysis["eval_after"]["value"],
-        mover,
+
+@app.post("/api/practice/check_lines")
+async def practice_check_lines(req: PracticeLinesRequest) -> dict:
+    board_before = parse_fen(req.fen)
+    move = resolve_legal_move(
+        board_before,
+        from_sq=req.from_sq,
+        to_sq=req.to_sq,
+        promotion=req.promotion,
     )
-    cls = analysis["classification"]
-    board_after = chess.Board(analysis["fen_after"])
-
-    passed = (
-        board_after.is_checkmate()
-        or cls in ("brilliant", "best", "excellent")
-        or (cls == "good" and wp_after >= 0.85)
+    lines_before = [line.model_dump() for line in req.lines_before]
+    lines_after = (
+        [line.model_dump() for line in req.lines_after]
+        if req.lines_after is not None
+        else None
     )
-
-    reply_move: Optional[dict] = None
-    state_after_reply: Optional[dict] = None
-    continue_combo = False
-
-    if (passed or req.free_play) and not board_after.is_game_over(claim_draw=True):
-        # Continue multi-move forcing combinations (e.g. mate in 2/3) or free-play sparring.
-        a_type = analysis["eval_after"]["type"]
-        a_val = analysis["eval_after"]["value"]
-        is_short_mate = a_type == "mate" and (
-            (a_val > 0 and mover == chess.WHITE) or (a_val < 0 and mover == chess.BLACK)
-        ) and abs(a_val) <= 3
-
-        reply_uci = refutation_pv[0] if refutation_pv else None
-        if reply_uci:
-            try:
-                reply_mv = chess.Move.from_uci(reply_uci)
-                if reply_mv in board_after.legal_moves:
-                    reply_san = board_after.san(reply_mv)
-                    board_reply = board_after.copy(stack=False)
-                    board_reply.push(reply_mv)
-                    reply_move = {
-                        "from": chess.square_name(reply_mv.from_square),
-                        "to": chess.square_name(reply_mv.to_square),
-                        "promotion": chess.piece_symbol(reply_mv.promotion).lower()
-                        if reply_mv.promotion
-                        else None,
-                        "uci": reply_mv.uci(),
-                        "san": reply_san,
-                    }
-                    state_after_reply = board_state(board_reply)
-                    if passed and is_short_mate and not board_reply.is_game_over(claim_draw=True):
-                        continue_combo = True
-            except ValueError:
-                pass
-
-    return {
-        **analysis,
-        "passed": passed,
-        "solved": passed and not continue_combo,
-        "continue_combo": continue_combo,
-        "reply_move": reply_move,
-        "state_after_reply": state_after_reply,
-    }
+    analysis = build_coach_analysis(board_before, move, lines_before, lines_after)
+    return grade_practice_analysis(board_before, analysis, req.free_play)
