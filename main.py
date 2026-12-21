@@ -76,7 +76,6 @@ def find_engine() -> Optional[str]:
     unix_candidates = [
         BASE_DIR / "stockfish_13" / "stockfish",
         BASE_DIR / "stockfish_13" / "stockfish_13_linux_x64",
-        BASE_DIR / "stockfish_13" / "sf_13" / "src" / "stockfish",
         BASE_DIR / "stockfish",
         *sorted((BASE_DIR / "stockfish_13").glob("stockfish*")),
     ]

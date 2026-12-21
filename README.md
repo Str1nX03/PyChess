@@ -40,7 +40,6 @@ static/
   app.js                Board rendering, clocks, moves, evaluation, game flow
 stockfish_13/
   stockfish_13_win_x64.exe   Bundled engine
-  sf_13/                Stockfish 13 source code
 ```
 
 ## API
